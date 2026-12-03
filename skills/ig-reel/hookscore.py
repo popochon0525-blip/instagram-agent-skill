@@ -28,6 +28,12 @@ Usage
   python3 hookscore.py --hook "I lost $18,000 on one missing contract."
   pbpaste | python3 hookscore.py -
   python3 hookscore.py hooks.txt --json
+  python3 hookscore.py --hook "포포가 벽을 짚는다 = 응가 신호" --names 포포
+
+Korean hooks are detected automatically and scored on Korean terms: length in
+syllables, tension from word stems (몰래, 절대, 근데...), address from sentence
+endings (마라, 하세요). Pass --names so a pet's or a person's name counts as
+the concrete marker it is.
 """
 
 import argparse
@@ -107,6 +113,148 @@ DEALBREAKERS = [
     (EMOJI_RE,
      "Emoji in the hook. On-screen text at hook size has room for words or for an emoji, not both."),
 ]
+
+
+# --- Korean -----------------------------------------------------------------
+# Korean glues particles and endings onto words, so the English word lists
+# above never match it and a whole Korean hook counts as one or two "words".
+# Korean hooks are scored on their own terms: syllables for length, word stems
+# for tension, sentence endings for who is being addressed.
+
+HANGUL_RE = re.compile(r"[\uac00-\ud7a3]")
+KO_SYLLABLES_PER_SEC = 5.5               # on-camera Korean, roughly
+
+KO_STAKES = [
+    "절대", "아무도", "하지 마", "하지마", "마라", "마세요", "말고", "실수", "후회",
+    "손해", "망했", "망함", "몰래", "비밀", "은밀", "들킴", "들켰", "들킬", "경고",
+    "주의", "금지", "처음", "마지막", "결국", "갑자기", "드디어", "근데", "그런데",
+    "하지만", "인데", "는데", "대신", "없이", "없던", "무조건", "필수", "신호",
+    "레전드", "최악", "최고", "유일", "충격", "반전", "진실", "정체", "이유",
+]
+KO_NEGATION_RE = re.compile(r"(?:^|\s)(?:안|못)\s")   # "안 해", not "안녕"
+KO_COUNT_RE = re.compile(
+    r"(?:한|두|세|네|다섯|여섯|일곱|여덟|아홉|열)\s?"
+    r"(?:번|개|명|마리|시간|달|살|가지|단계|줄|군데)")
+KO_MONEY_RE = re.compile(r"\d[\d,]*\s?(?:원|만원|억)")
+KO_WEAK_OPENERS = ["안녕", "여러분", "오늘은", "오늘", "자 ", "그래서", "음 ",
+                   "이번 영상", "이 영상", "혹시", "일단", "그냥"]
+KO_VIEWER_RE = re.compile(r"여러분|당신|너희|너네|니가|네가|너도|너는|님들")
+KO_IMPERATIVE_RE = re.compile(
+    r"(?:세요|해라|하라|마라|하지\s?마|해봐|봐봐|보지\s?마|봐|줘|주세요)(?=[\s.!?…~]|$)")
+KO_FIRST_RE = re.compile(r"(?:^|\s)(?:나|내|저|제|우리)(?:는|가|도|를|의|랑|만)?(?=\s|$)")
+
+KO_DEALBREAKERS = [
+    (re.compile(r"^\s*(?:안녕|여러분\s?안녕)"),
+     "Greeting (안녕하세요). Nobody came to the feed to be greeted."),
+    (re.compile(r"(?:이번|오늘|이)\s?영상(?:에서|은|에선)|보여\s?드릴게요|알려\s?드릴게요"),
+     "Video preamble (이번 영상에서...). Delete it and open on the payoff."),
+    (re.compile(r"스크롤\s?(?:멈춰|내리지)"),
+     "Opens with \"stop scrolling\". Asking for attention proves you have not earned it."),
+    (HASHTAG_RE,
+     "Hashtag in the hook. Hashtags belong at the bottom of the caption, if anywhere."),
+    (EMOJI_RE,
+     "Emoji in the hook. On-screen text at hook size has room for words or for an emoji, not both."),
+]
+
+
+def is_korean(text):
+    letters = [c for c in text if c.isalpha()]
+    return bool(letters) and len(HANGUL_RE.findall(text)) / len(letters) >= 0.3
+
+
+def syllables(text):
+    """Spoken units: one per Hangul block, one per digit run or latin word."""
+    return (len(HANGUL_RE.findall(text))
+            + len(re.findall(r"\d[\d,.]*", text))
+            + len(re.findall(r"[A-Za-z]+", text)))
+
+
+def _names_in(text, names):
+    return [n for n in names if n and n in text]
+
+
+def ko_length(text, names=()):
+    n = syllables(text)
+    secs = n / KO_SYLLABLES_PER_SEC
+    chars = len(text.strip())
+    if 6 <= n <= 18:
+        score = 100.0
+    elif n < 6:
+        score = clamp(100 - (6 - n) * 12)
+    else:
+        score = clamp(100 - (n - 18) * 6)
+    if chars > 30:                       # two lines of big on-screen text
+        score -= 12
+    return clamp(score), f"{n} syllables, {chars} chars, ~{secs:.1f}s spoken (want 6-18 syllables)"
+
+
+def ko_specificity(text, names=()):
+    nums = [m.strip() for m in NUMBER_RE.findall(text) if m.strip()]
+    counts = KO_COUNT_RE.findall(text) + KO_MONEY_RE.findall(text)
+    named = _names_in(text, names)
+    hits = len(nums) + len(counts) + len(named)
+    score = 15.0 if hits == 0 else clamp(45 + hits * 30)
+    found = ", ".join((nums + counts + named)[:4])
+    return score, (f"{hits} concrete marker(s)" + (f": {found}" if found else
+                   " - no number, no name, nothing checkable"))
+
+
+def _ko_stakes_found(text):
+    found = [s for s in KO_STAKES if s in text]
+    if KO_NEGATION_RE.search(" " + text + " "):
+        found.append("안/못")
+    if re.search(r"\?\s*$|\?\s", text):
+        found.append("question")
+    if re.search(r"\d[\d,]*\s?(?:원|만원)", text):
+        found.append("a price")
+    return found
+
+
+def ko_stakes(text, names=()):
+    markers = _ko_stakes_found(text)
+    n = len(markers)
+    score = {0: 20.0, 1: 70.0}.get(n, 100.0)
+    detail = f"{n} tension marker(s)" + (f": {', '.join(markers[:4])}" if markers else
+                                         " - nothing is at stake in this line")
+    return clamp(score), detail
+
+
+def ko_frontload(text, names=()):
+    chunks = text.split()
+    if not chunks:
+        return 0.0, "empty"
+    penalty, hit = 0, None
+    for weak in KO_WEAK_OPENERS:
+        if text.lstrip().startswith(weak):
+            penalty, hit = 30, weak.strip()
+            break
+    payload = None
+    for i, c in enumerate(chunks):
+        if (_ko_stakes_found(c) or NUMBER_RE.search(c) and re.search(r"\d", c)
+                or KO_COUNT_RE.search(c) or _names_in(c, names)):
+            payload = i
+            break
+    if payload is None:
+        base, where = 30.0, "no payload word anywhere in the line"
+    elif payload <= 2:
+        base, where = 100.0, f"payload at word {payload + 1}"
+    elif payload <= 4:
+        base, where = 70.0, f"payload at word {payload + 1}, could move forward"
+    else:
+        base, where = 40.0, f"payload at word {payload + 1}, too late"
+    return clamp(base - penalty), where + (f"; weak opener \"{hit}\"" if hit else "")
+
+
+def ko_address(text, names=()):
+    if KO_VIEWER_RE.search(text):
+        return 100.0, "speaks to the viewer"
+    if KO_IMPERATIVE_RE.search(text):
+        return 90.0, "imperative (마라 / 하세요 / 봐)"
+    if KO_FIRST_RE.search(text):
+        return 70.0, "first person, no viewer named"
+    if _names_in(text, names):
+        return 70.0, "about a named character"
+    return 35.0, "third person, nobody in the room"
 
 
 def clamp(n):
@@ -213,15 +361,25 @@ def check_address(text):
 CHECKS = ["LENGTH", "SPECIFICITY", "STAKES", "FRONTLOAD", "ADDRESS"]
 
 
-def run(text):
-    results = {
-        "LENGTH": check_length(text),
-        "SPECIFICITY": check_specificity(text),
-        "STAKES": check_stakes(text),
-        "FRONTLOAD": check_frontload(text),
-        "ADDRESS": check_address(text),
-    }
-    flags = [msg for pattern, msg in DEALBREAKERS if pattern.search(text)]
+def run(text, names=()):
+    if is_korean(text):
+        results = {
+            "LENGTH": ko_length(text, names),
+            "SPECIFICITY": ko_specificity(text, names),
+            "STAKES": ko_stakes(text, names),
+            "FRONTLOAD": ko_frontload(text, names),
+            "ADDRESS": ko_address(text, names),
+        }
+        flags = [msg for pattern, msg in KO_DEALBREAKERS if pattern.search(text)]
+    else:
+        results = {
+            "LENGTH": check_length(text),
+            "SPECIFICITY": check_specificity(text),
+            "STAKES": check_stakes(text),
+            "FRONTLOAD": check_frontload(text),
+            "ADDRESS": check_address(text),
+        }
+        flags = [msg for pattern, msg in DEALBREAKERS if pattern.search(text)]
     scores = [results[c][0] for c in CHECKS]
     # The weakest property caps the hook, same logic as detect.py: one bad
     # property is enough for the thumb to keep moving.
@@ -272,8 +430,11 @@ def main():
     ap = argparse.ArgumentParser(description="Score a Reel hook on five properties.")
     ap.add_argument("input", nargs="?", default="-", help="file with one hook per line, or -")
     ap.add_argument("--hook", help="score a single hook given on the command line")
+    ap.add_argument("--names", default="",
+                    help="comma-separated names that count as concrete (a pet, a person, a brand)")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args()
+    names = tuple(n.strip() for n in args.names.split(",") if n.strip())
 
     if args.hook:
         lines = [args.hook]
@@ -286,7 +447,7 @@ def main():
 
     payload = []
     for line in lines:
-        results, overall, verdict, flags = run(line)
+        results, overall, verdict, flags = run(line, names)
         payload.append({
             "hook": line,
             "checks": {k: {"score": round(v[0], 1), "detail": v[1]} for k, v in results.items()},
@@ -301,7 +462,7 @@ def main():
         return
 
     if len(payload) == 1:
-        results, overall, verdict, flags = run(lines[0])
+        results, overall, verdict, flags = run(lines[0], names)
         render_one(lines[0], results, overall, verdict, flags)
     else:
         render_table(sorted(payload, key=lambda r: -r["score"]))
